@@ -252,7 +252,7 @@ func (l *panickingLoader) callCount() int {
 }
 
 func TestReloadLoopSurvivesAPanic(t *testing.T) {
-	var logs bytes.Buffer
+	var logs syncBuffer
 	previous := slog.Default()
 	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
 	t.Cleanup(func() { slog.SetDefault(previous) })
@@ -286,4 +286,25 @@ func TestReloadLoopSurvivesAPanic(t *testing.T) {
 	if !strings.Contains(logs.String(), "cmsconfig reload") {
 		t.Errorf("the panic was not logged under the worker label: %s", logs.String())
 	}
+}
+
+// syncBuffer is read by the test while the reload loop keeps writing to it: the
+// loop has not stopped when the assertions run, and the handler's own mutex
+// serialises writers only, not a reader. Without this the check races the next
+// panic the loop logs.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }
