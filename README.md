@@ -1,5 +1,10 @@
 # svcbase
 
+[![ci](https://github.com/emmansun/svcbase/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/emmansun/svcbase/actions/workflows/ci.yml)
+[![Go Reference](https://pkg.go.dev/badge/github.com/emmansun/svcbase.svg)](https://pkg.go.dev/github.com/emmansun/svcbase)
+[![Go version](https://img.shields.io/github/go-mod/go-version/emmansun/svcbase)](https://github.com/emmansun/svcbase/blob/main/go.mod)
+[![License](https://img.shields.io/github/license/emmansun/svcbase)](LICENSE)
+
 Shared Go building blocks for Go services. The first tenants are the Azure
 Monitor exporter, the panic boundary that three services each carried their own
 copy of, the process lifecycle they had each solved differently, the
@@ -18,6 +23,7 @@ platform/cache                    bounded fetch-through cache, name registry, bo
 platform/cmsconfig                config-agent client: descriptors, token, fetch, flatten, expand, reload
 platform/fanout                   ordered bounded fan-out with per-item outcomes, and fail-fast abort
 platform/health                   dependency-health port: bounded cached checks, critical gating
+platform/httpdep                  one outbound HTTP attempt as one client span, at the call site or in a RoundTripper
 platform/inflight                 bounded tracker pairing a client's start and terminal events into one span
 platform/lifecycle                probe state (Manager) and reverse-order close list (Steps)
 platform/safecall                 panic boundaries: Do (this goroutine), Await (bounded wait)
@@ -25,6 +31,13 @@ platform/telemetry                the operation a span belongs to, and the Go ru
 platform/telemetry/azuremonitor   Azure Monitor envelope exporter (traces + metrics)
 platform/workpool                 fixed workers draining one bounded queue, each pass yielding its rest
 ```
+
+Which side a new package lands on: an instrumentation that speaks one
+protocol's vocabulary sits at the top level, next to the concern it serves -
+`httpdep` for net/http, `inflight` for a client's start and terminal events.
+`telemetry` holds what is protocol-agnostic, the operation a span belongs to and
+the runtime gauges, plus the exporter under it. Moving one of a pair without the
+other would split it.
 
 Each package keeps the API its callers already use. Extraction is a move, not a
 rewrite: the tests that shipped with the code came along and still pin the same
@@ -147,6 +160,17 @@ command, no collection and no peer of its own. It also takes no driver type: an
 `Attempt` is a plain struct, and the two consumers keep the translation from
 their driver's events into it, together with the closed sets that decide what is
 safe to report. That is why importing this package adds no dependency here.
+
+`platform/httpdep` is the one case where two services had the same dependency
+and two different recordings of it: one wrapped the call site, the other wrapped
+a `RoundTripper` for clients a third-party SDK owned. Both shapes are kept
+because each is the only seam its caller has, and both run one attempt - the
+same `<METHOD> <host>` name, the same bounded attributes, the same ending when
+the body is closed - so a dependency recorded either way reads the same in the
+portal. What came in with the merge: the W3C header is injected only for a
+target that asks for it, an existing valid parent is never replaced, an outcome
+is one of three bounded values, and no error text is recorded because net/http
+puts the full URL in it.
 
 `platform/safecall` was the union of the three copies: one goroutine boundary,
 so the nil-logger fallback, the 64-character worker label and the
