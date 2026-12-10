@@ -141,7 +141,15 @@ func (h *correlationHandler) WithGroup(name string) slog.Handler {
 // Redaction is applied by construction (same rules as stdout). A service that
 // configured no logger provider exports nothing, so the bridge stays harmless
 // before telemetry is set up.
+//
+// A record written outside a span is exported: there is no decision to follow,
+// and the log is the only signal it produces. A record written inside a span
+// follows that span's sampling decision, because a trace the sampler dropped
+// would otherwise reappear as log-only fragments nothing else joins to.
 func (h *correlationHandler) emitOTel(ctx context.Context, r slog.Record) {
+	if sc := trace.SpanContextFromContext(ctx); sc.IsValid() && !sc.IsSampled() {
+		return
+	}
 	scope := h.scope
 	if scope == "" {
 		scope = defaultScope

@@ -43,7 +43,10 @@ other would split it.
 `logging` writes the record and `telemetry` decides where records go: the
 handler redacts by construction and bridges each record to whichever logger
 provider the process installed, so the two package paths stay independent and a
-service that never enables export still gets its stdout log.
+service that never enables export still gets its stdout log. The bridge follows
+the span it was written inside: a record in a sampled span is exported, one in a
+span the sampler dropped is not, and a record outside any span is exported
+because the log is then the only signal. stdout keeps every record either way.
 
 Each package keeps the API its callers already use. Extraction is a move, not a
 rewrite: the tests that shipped with the code came along and still pin the same

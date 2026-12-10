@@ -12,6 +12,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/log"
 	sdklog "go.opentelemetry.io/otel/sdk/log"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // bridgeSink captures exported log records synchronously (SimpleProcessor).
@@ -129,6 +130,49 @@ func TestNewStdoutOnlyDoesNotBridge(t *testing.T) {
 	if recs := sink.snapshot(); len(recs) != 0 {
 		t.Fatalf("stdout-only logger must not bridge to OTel, got %d records", len(recs))
 	}
+}
+
+// TestBridgeFollowsTheSpanSamplingDecision keeps exported logs aligned with the
+// exported trace: a record written inside a sampled span is exported, one inside
+// a span the sampler dropped is not, and a record outside any span - where the
+// log is the only signal - is always exported. stdout is subject to none of it.
+func TestBridgeFollowsTheSpanSamplingDecision(t *testing.T) {
+	sink := installBridge(t)
+	var buf bytes.Buffer
+	logger := NewWithWriter(&buf, "info", "svc")
+
+	logger.InfoContext(sampledContext(false), "dropped with its trace")
+	if recs := sink.snapshot(); len(recs) != 0 {
+		t.Fatalf("an unsampled span exported %d record(s), want 0", len(recs))
+	}
+	if !strings.Contains(buf.String(), "dropped with its trace") {
+		t.Fatalf("stdout lost the record of an unsampled span: %s", buf.String())
+	}
+
+	logger.InfoContext(sampledContext(true), "kept with its trace")
+	if recs := sink.snapshot(); len(recs) != 1 {
+		t.Fatalf("a sampled span exported %d record(s), want 1", len(recs))
+	}
+
+	logger.Info("outside any span")
+	if recs := sink.snapshot(); len(recs) != 2 {
+		t.Fatalf("records exported in total = %d, want 2", len(recs))
+	}
+}
+
+// sampledContext carries a span context with or without the sampled flag; the
+// bridge only reads the flag, so no tracer or SDK is needed here.
+func sampledContext(sampled bool) context.Context {
+	sc := trace.NewSpanContext(trace.SpanContextConfig{
+		TraceID:    trace.TraceID{0x01},
+		SpanID:     trace.SpanID{0x01},
+		TraceFlags: trace.FlagsSampled,
+		Remote:     true,
+	})
+	if !sampled {
+		sc = sc.WithTraceFlags(0)
+	}
+	return trace.ContextWithSpanContext(context.Background(), sc)
 }
 
 // A logger built without a service name still bridges, under the package's own
