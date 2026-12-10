@@ -26,7 +26,7 @@ platform/health                   dependency-health port: bounded cached checks,
 platform/httpdep                  one outbound HTTP attempt as one client span, at the call site or in a RoundTripper
 platform/inflight                 bounded tracker pairing a client's start and terminal events into one span
 platform/lifecycle                probe state (Manager) and reverse-order close list (Steps)
-platform/logging                  structured JSON logs with secret redaction, span and request correlation
+platform/logging                  structured JSON logs with deep redaction, span and request correlation
 platform/safecall                 panic boundaries: Do (this goroutine), Await (bounded wait)
 platform/telemetry                the operation a span belongs to, and the Go runtime gauges
 platform/telemetry/azuremonitor   Azure Monitor envelope exporter (traces + metrics)
@@ -120,11 +120,10 @@ differ, and that half is not here.
 while it moved: a bridged record whose logger has no service name falls back to
 this module's own scope instead of that service's name, and the comments name
 the process-wide logger provider rather than a package path inside the service. The copies had also drifted: two services carried a request correlation identifier as well - a sanitised header value kept in the context and stamped on every record - so that half came along, and a copy that never had it logs exactly as before.
-What travelled is the shape - JSON on stdout, redaction by key fragment and by
-value marker, trace and span ids and the request correlation identifier read from the context, and the bridge to
+What travelled is the shape - JSON on stdout, redaction by key fragment and by value marker, and inside anything logged as one value (a struct, a map, a slice, a type with its own JSON form), trace and span ids and the request correlation identifier read from the context, and the bridge to
 whichever logger provider the process installed. The key fragments and secret
 markers are part of that record contract, not a service's configuration, which
-is why they moved with the code instead of staying behind as settings.
+is why they moved with the code instead of staying behind as settings. A second service's copy carried the deeper half - walking into a struct, a map, a slice or a type with its own JSON form, under a per-attribute budget so one huge value cannot starve the record - and that layer is now part of the handler chain, ahead of the JSON marshal, so the flat union and the nested union are one implementation.
 
 `platform/cmsconfig` is the config-agent client, and it came from the service
 whose port was the complete one: it reads one directory per bound instance, takes

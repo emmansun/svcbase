@@ -4,7 +4,10 @@
 // correlation identifier when the context carries one, and sensitive
 // attributes (tokens, passwords, private keys, connection strings, full bodies
 // or private configuration) are redacted before serialization. Callers pass
-// reviewed fields only; the handler adds defense-in-depth key/value redaction.
+// reviewed fields only; the handler adds defense-in-depth redaction by key and by
+// value marker, and walks into anything handed to slog.Any - a struct, a map, a
+// slice, a type with its own JSON form - because the JSON marshal happens after
+// the leaf hook has already run.
 //
 // Records are also bridged to the global OpenTelemetry LoggerProvider so they
 // are exported as MessageData traces when the service has configured one. The
@@ -13,6 +16,7 @@ package logging
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"log/slog"
 	"os"
@@ -53,12 +57,16 @@ func NewStdoutOnly(level, serviceName string) *slog.Logger {
 }
 
 func newLogger(w io.Writer, level, serviceName string, bridge bool) *slog.Logger {
-	opts := &slog.HandlerOptions{
-		Level:       parseLevel(level),
-		ReplaceAttr: redactAttr,
+	opts := &slog.HandlerOptions{Level: parseLevel(level)}
+	// The order matters: the correlation layer adds the identifiers every record
+	// carries, and the sanitising layer rewrites the values the JSON handler would
+	// otherwise marshal untouched - including the inside of a struct, map or slice
+	// handed to slog.Any, which ReplaceAttr never sees.
+	handler := &correlationHandler{
+		inner:  &sanitizingHandler{inner: slog.NewJSONHandler(w, opts)},
+		bridge: bridge,
+		scope:  serviceName,
 	}
-	inner := slog.NewJSONHandler(w, opts)
-	handler := &correlationHandler{inner: inner, bridge: bridge, scope: serviceName}
 	logger := slog.New(handler)
 	if serviceName != "" {
 		logger = logger.With(slog.String("service", serviceName))
@@ -144,10 +152,10 @@ func (h *correlationHandler) emitOTel(ctx context.Context, r slog.Record) {
 	rec.SetSeverity(slogSeverityToOTel(r.Level))
 	rec.SetBody(attribute.StringValue(r.Message))
 	for _, a := range h.preAttrs {
-		rec.AddAttributes(slogAttrToKeyValue(redactAttr(nil, a)))
+		rec.AddAttributes(slogAttrToKeyValue(sanitizeAttr(a, newRedactionBudget())))
 	}
 	r.Attrs(func(a slog.Attr) bool {
-		rec.AddAttributes(slogAttrToKeyValue(redactAttr(nil, a)))
+		rec.AddAttributes(slogAttrToKeyValue(sanitizeAttr(a, newRedactionBudget())))
 		return true
 	})
 	logger.Emit(ctx, rec)
@@ -167,7 +175,9 @@ func slogSeverityToOTel(level slog.Level) log.Severity {
 	}
 }
 
-// slogAttrToKeyValue converts a redacted slog attribute to an OTel key/value.
+// slogAttrToKeyValue converts a sanitised slog attribute to an OTel key/value.
+// A group or an arbitrary value has no flat OTel form, so it is rendered as its
+// sanitised JSON text: the leaves met the same rules before this point.
 func slogAttrToKeyValue(a slog.Attr) attribute.KeyValue {
 	switch a.Value.Kind() {
 	case slog.KindString:
@@ -178,6 +188,11 @@ func slogAttrToKeyValue(a slog.Attr) attribute.KeyValue {
 		return attribute.Float64(a.Key, a.Value.Float64())
 	case slog.KindBool:
 		return attribute.Bool(a.Key, a.Value.Bool())
+	case slog.KindGroup, slog.KindAny:
+		if encoded, err := json.Marshal(a.Value.Any()); err == nil {
+			return attribute.String(a.Key, string(encoded))
+		}
+		return attribute.String(a.Key, RedactedPlaceholder)
 	default:
 		return attribute.String(a.Key, a.Value.String())
 	}
@@ -217,16 +232,4 @@ func looksLikeSecret(value string) bool {
 		}
 	}
 	return false
-}
-
-// redactAttr is the slog ReplaceAttr hook. It is invoked for every attribute,
-// including leaves nested inside groups, so redaction applies at any depth.
-func redactAttr(_ []string, a slog.Attr) slog.Attr {
-	if isSensitiveKey(a.Key) {
-		return slog.String(a.Key, RedactedPlaceholder)
-	}
-	if a.Value.Kind() == slog.KindString && looksLikeSecret(a.Value.String()) {
-		return slog.String(a.Key, RedactedPlaceholder)
-	}
-	return a
 }
