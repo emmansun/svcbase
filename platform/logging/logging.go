@@ -1,0 +1,223 @@
+// Package logging provides structured correlation logs emitted to stdout/stderr
+// with secret redaction by construction. Every record carries the OpenTelemetry
+// trace/span correlation identifiers when a span is active, and sensitive
+// attributes (tokens, passwords, private keys, connection strings, full bodies
+// or private configuration) are redacted before serialization. Callers pass
+// reviewed fields only; the handler adds defense-in-depth key/value redaction.
+//
+// Records are also bridged to the global OpenTelemetry LoggerProvider so they
+// are exported as MessageData traces when the service has configured one. The
+// bridge applies the same redaction.
+package logging
+
+import (
+	"context"
+	"io"
+	"log/slog"
+	"os"
+	"strings"
+
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/log"
+	"go.opentelemetry.io/otel/trace"
+)
+
+// RedactedPlaceholder replaces any sensitive attribute value.
+const RedactedPlaceholder = "[REDACTED]"
+
+// defaultScope names the instrumentation scope of bridged records when the
+// caller passes no service name. A logger without a name is legal but every
+// record then shares one nameless scope, which a backend cannot tell apart from
+// another service's.
+const defaultScope = "svcbase"
+
+// New builds the service logger. Level is parsed from the configured logging
+// level (debug/info/warn/error, default info). Records are JSON on stdout so the
+// platform collects them without instance log files.
+func New(level, serviceName string) *slog.Logger {
+	return newLogger(os.Stdout, level, serviceName, true)
+}
+
+// NewWithWriter is the testable constructor; production uses stdout.
+func NewWithWriter(w io.Writer, level, serviceName string) *slog.Logger {
+	return newLogger(w, level, serviceName, true)
+}
+
+// NewStdoutOnly builds a logger that emits to stdout without bridging to OTel.
+// It is used for telemetry-exporter diagnostics so export failures are never
+// re-exported as telemetry (which would create a feedback loop under outage).
+func NewStdoutOnly(level, serviceName string) *slog.Logger {
+	return newLogger(os.Stdout, level, serviceName, false)
+}
+
+func newLogger(w io.Writer, level, serviceName string, bridge bool) *slog.Logger {
+	opts := &slog.HandlerOptions{
+		Level:       parseLevel(level),
+		ReplaceAttr: redactAttr,
+	}
+	inner := slog.NewJSONHandler(w, opts)
+	handler := &correlationHandler{inner: inner, bridge: bridge, scope: serviceName}
+	logger := slog.New(handler)
+	if serviceName != "" {
+		logger = logger.With(slog.String("service", serviceName))
+	}
+	return logger
+}
+
+func parseLevel(level string) slog.Level {
+	switch strings.ToLower(strings.TrimSpace(level)) {
+	case "debug":
+		return slog.LevelDebug
+	case "warn", "warning":
+		return slog.LevelWarn
+	case "error":
+		return slog.LevelError
+	default:
+		return slog.LevelInfo
+	}
+}
+
+// correlationHandler injects trace/span correlation identifiers from the context
+// into every record before delegating to the redacting JSON handler. When bridge
+// is set it also emits the redacted record to the global OTel LoggerProvider.
+type correlationHandler struct {
+	inner    slog.Handler
+	bridge   bool
+	scope    string
+	preAttrs []slog.Attr
+}
+
+func (h *correlationHandler) Enabled(ctx context.Context, level slog.Level) bool {
+	return h.inner.Enabled(ctx, level)
+}
+
+func (h *correlationHandler) Handle(ctx context.Context, r slog.Record) error {
+	if sc := trace.SpanContextFromContext(ctx); sc.IsValid() {
+		r = r.Clone()
+		r.AddAttrs(
+			slog.String("trace_id", sc.TraceID().String()),
+			slog.String("span_id", sc.SpanID().String()),
+		)
+	}
+	if h.bridge {
+		h.emitOTel(ctx, r)
+	}
+	return h.inner.Handle(ctx, r)
+}
+
+func (h *correlationHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
+	return &correlationHandler{
+		inner:    h.inner.WithAttrs(attrs),
+		bridge:   h.bridge,
+		scope:    h.scope,
+		preAttrs: append(append([]slog.Attr{}, h.preAttrs...), attrs...),
+	}
+}
+
+func (h *correlationHandler) WithGroup(name string) slog.Handler {
+	return &correlationHandler{inner: h.inner.WithGroup(name), bridge: h.bridge, scope: h.scope, preAttrs: h.preAttrs}
+}
+
+// emitOTel bridges the redacted, correlated record to the global OTel
+// LoggerProvider so structured logs are also exported as MessageData traces.
+// Redaction is applied by construction (same rules as stdout). A service that
+// configured no logger provider exports nothing, so the bridge stays harmless
+// before telemetry is set up.
+func (h *correlationHandler) emitOTel(ctx context.Context, r slog.Record) {
+	scope := h.scope
+	if scope == "" {
+		scope = defaultScope
+	}
+	logger := otel.GetLoggerProvider().Logger(scope)
+	var rec log.Record
+	rec.SetTimestamp(r.Time)
+	rec.SetSeverity(slogSeverityToOTel(r.Level))
+	rec.SetBody(attribute.StringValue(r.Message))
+	for _, a := range h.preAttrs {
+		rec.AddAttributes(slogAttrToKeyValue(redactAttr(nil, a)))
+	}
+	r.Attrs(func(a slog.Attr) bool {
+		rec.AddAttributes(slogAttrToKeyValue(redactAttr(nil, a)))
+		return true
+	})
+	logger.Emit(ctx, rec)
+}
+
+// slogSeverityToOTel maps a slog level to an OTel log severity.
+func slogSeverityToOTel(level slog.Level) log.Severity {
+	switch {
+	case level >= slog.LevelError:
+		return log.SeverityError
+	case level >= slog.LevelWarn:
+		return log.SeverityWarn
+	case level >= slog.LevelInfo:
+		return log.SeverityInfo
+	default:
+		return log.SeverityDebug
+	}
+}
+
+// slogAttrToKeyValue converts a redacted slog attribute to an OTel key/value.
+func slogAttrToKeyValue(a slog.Attr) attribute.KeyValue {
+	switch a.Value.Kind() {
+	case slog.KindString:
+		return attribute.String(a.Key, a.Value.String())
+	case slog.KindInt64:
+		return attribute.Int64(a.Key, a.Value.Int64())
+	case slog.KindFloat64:
+		return attribute.Float64(a.Key, a.Value.Float64())
+	case slog.KindBool:
+		return attribute.Bool(a.Key, a.Value.Bool())
+	default:
+		return attribute.String(a.Key, a.Value.String())
+	}
+}
+
+// sensitiveKeyFragments are matched case-insensitively against attribute keys.
+// Bare "key" is intentionally excluded to avoid redacting unrelated fields.
+var sensitiveKeyFragments = []string{
+	"password", "passwd", "secret", "token", "authorization",
+	"apikey", "api_key", "privatekey", "private_key",
+	"app_key", "home_app_key",
+	"connectionstring", "connection_string", "credential",
+	"instrumentationkey", "ikey", "accountkey", "sharedaccesssignature",
+}
+
+// secretValueMarkers identify secret-bearing string values regardless of key.
+var secretValueMarkers = []string{
+	"InstrumentationKey=", "AccountKey=", "SharedAccessSignature=",
+	"BEGIN RSA PRIVATE KEY", "BEGIN EC PRIVATE KEY", "BEGIN PRIVATE KEY",
+	"BEGIN OPENSSH PRIVATE KEY", "Bearer ",
+}
+
+func isSensitiveKey(key string) bool {
+	lower := strings.ToLower(key)
+	for _, fragment := range sensitiveKeyFragments {
+		if strings.Contains(lower, fragment) {
+			return true
+		}
+	}
+	return false
+}
+
+func looksLikeSecret(value string) bool {
+	for _, marker := range secretValueMarkers {
+		if strings.Contains(value, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// redactAttr is the slog ReplaceAttr hook. It is invoked for every attribute,
+// including leaves nested inside groups, so redaction applies at any depth.
+func redactAttr(_ []string, a slog.Attr) slog.Attr {
+	if isSensitiveKey(a.Key) {
+		return slog.String(a.Key, RedactedPlaceholder)
+	}
+	if a.Value.Kind() == slog.KindString && looksLikeSecret(a.Value.String()) {
+		return slog.String(a.Key, RedactedPlaceholder)
+	}
+	return a
+}

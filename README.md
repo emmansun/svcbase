@@ -26,6 +26,7 @@ platform/health                   dependency-health port: bounded cached checks,
 platform/httpdep                  one outbound HTTP attempt as one client span, at the call site or in a RoundTripper
 platform/inflight                 bounded tracker pairing a client's start and terminal events into one span
 platform/lifecycle                probe state (Manager) and reverse-order close list (Steps)
+platform/logging                  structured JSON logs with secret redaction and span correlation
 platform/safecall                 panic boundaries: Do (this goroutine), Await (bounded wait)
 platform/telemetry                the operation a span belongs to, and the Go runtime gauges
 platform/telemetry/azuremonitor   Azure Monitor envelope exporter (traces + metrics)
@@ -38,6 +39,11 @@ protocol's vocabulary sits at the top level, next to the concern it serves -
 `telemetry` holds what is protocol-agnostic, the operation a span belongs to and
 the runtime gauges, plus the exporter under it. Moving one of a pair without the
 other would split it.
+
+`logging` writes the record and `telemetry` decides where records go: the
+handler redacts by construction and bridges each record to whichever logger
+provider the process installed, so the two package paths stay independent and a
+service that never enables export still gets its stdout log.
 
 Each package keeps the API its callers already use. Extraction is a move, not a
 rewrite: the tests that shipped with the code came along and still pin the same
@@ -109,6 +115,16 @@ that writes the attribute and the half that reads it can no longer drift.
 Building the providers out of a service's own settings stays in each service:
 the export switches, the connection-string source and the log bridge still
 differ, and that half is not here.
+
+`platform/logging` was one service's copy, and two deliberate edits were made
+while it moved: a bridged record whose logger has no service name falls back to
+this module's own scope instead of that service's name, and the comments name
+the process-wide logger provider rather than a package path inside the service.
+What travelled is the shape - JSON on stdout, redaction by key fragment and by
+value marker, trace and span ids read from the context, and the bridge to
+whichever logger provider the process installed. The key fragments and secret
+markers are part of that record contract, not a service's configuration, which
+is why they moved with the code instead of staying behind as settings.
 
 `platform/cmsconfig` is the config-agent client, and it came from the service
 whose port was the complete one: it reads one directory per bound instance, takes
