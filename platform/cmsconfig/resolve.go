@@ -19,6 +19,7 @@ type Snapshot struct {
 	generation uint64
 	values     map[string]string
 	keys       []string
+	relaxed    []RelaxedMatch
 }
 
 // Value returns the resolved value of a dotted property name, and whether the
@@ -100,11 +101,22 @@ type Inputs struct {
 // properties second, the process environment last as a lookup-only fallback.
 // Environment values are never materialised into the snapshot — the resolver
 // must not end up holding the whole process environment as configuration.
+//
+// One step sits between the layers and the environment: a reference that no
+// layer defines exactly is folded against the credential layer (see
+// relaxedIndex). That is where Spring's relaxed binding lived — an exact-match
+// resolver inherits nothing from it — but it is applied here rather than in
+// every service's property file, so a platform that publishes `accessKeyId`
+// resolves a reference to `access-key-id` without a second spelling in the
+// chain. Exact spellings always win, in every layer, so this service's own
+// properties stay exact and a typo in them remains a failure.
 func Build(in Inputs) (*Snapshot, error) {
 	resolver := &resolver{
-		layers: nonEmpty(in.CMS, in.Packaged),
-		env:    in.Env,
-		memo:   make(map[string]string, len(in.CMS)+len(in.Packaged)),
+		layers:  nonEmpty(in.CMS, in.Packaged),
+		env:     in.Env,
+		memo:    make(map[string]string, len(in.CMS)+len(in.Packaged)),
+		cms:     in.CMS,
+		relaxed: relaxedIndex(in.CMS),
 	}
 	if resolver.env == nil {
 		resolver.env = OSEnv
@@ -134,6 +146,7 @@ func Build(in Inputs) (*Snapshot, error) {
 		snapshot.values[key] = value
 		snapshot.keys = append(snapshot.keys, key)
 	}
+	snapshot.relaxed = resolver.relaxedMatches()
 	return snapshot, nil
 }
 
@@ -162,6 +175,12 @@ type resolver struct {
 	layers []Values
 	env    Env
 	memo   map[string]string
+	// cms is the credential layer on its own, and relaxed its folded index: a
+	// reference the platform spells differently is answered there and nowhere
+	// else. published records which lookups needed it, for diagnostics.
+	cms       Values
+	relaxed   map[string][]string
+	published map[string]string
 }
 
 // raw finds the highest-priority layer that defines key.
@@ -172,6 +191,38 @@ func (r *resolver) raw(key string) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+// rawRelaxed finds key in the credential layer under another spelling of the
+// same name, and records which payload key answered.
+//
+// Exact-first is deliberate, and is the one place this resolver does not follow
+// property-source precedence: a relaxed credential match never shadows a key
+// this service defines itself, so a packaged typo stays a failure instead of
+// being silently satisfied by a credential that happens to fold the same way.
+func (r *resolver) rawRelaxed(key string) (string, bool, error) {
+	if len(r.relaxed) == 0 {
+		return "", false, nil
+	}
+	keys := r.relaxed[foldedName(key)]
+	if len(keys) == 0 {
+		return "", false, nil
+	}
+	if len(keys) > 1 {
+		// Two payload keys that fold together make the reference a coin toss;
+		// naming both is the only answer a deployment can act on.
+		return "", false, fmt.Errorf("%q is ambiguous: the credential layer publishes %s",
+			key, strings.Join(keys, " and "))
+	}
+	value := r.cms[keys[0]]
+	if strings.TrimSpace(value) == "" {
+		return "", false, nil
+	}
+	if r.published == nil {
+		r.published = map[string]string{}
+	}
+	r.published[key] = keys[0]
+	return value, true, nil
 }
 
 // value resolves one key, following references and refusing cycles.
@@ -189,7 +240,14 @@ func (r *resolver) value(key string, stack []string) (string, bool, error) {
 	}
 	raw, ok := r.raw(key)
 	if !ok {
-		return "", false, nil
+		relaxed, found, err := r.rawRelaxed(key)
+		if err != nil {
+			return "", false, err
+		}
+		if !found {
+			return "", false, nil
+		}
+		raw = relaxed
 	}
 	expanded, err := r.expandText(raw, append(stack, key), 0)
 	if err != nil {

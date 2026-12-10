@@ -133,7 +133,15 @@ whose port was the complete one: it reads one directory per bound instance, take
 a client credential, fetches the configuration document, flattens the instance
 credentials to `<instance>.<key>`, expands `${...}` references and swaps a
 versioned snapshot behind a reload loop, and it also carries the local-file mode
-and the key/length/hash diagnostic a capture is compared against. What stayed
+and the key/length/hash diagnostic a capture is compared against. One fold came
+along with the expansion because the Java runtime had it below this code rather
+than inside it: a reference that no layer spells exactly is folded against the
+credential layer with case and the `-`/`_` separators ignored, so a platform that
+publishes `accessKeyId` still satisfies a property file that chains
+`access-key-id`. Dots are not folded, exact spellings win in every layer, and
+two payload keys that fold together are named as ambiguous rather than guessed
+at; each lookup that needed the fold is reported, so a renamed platform field is
+visible in the log instead of merely tolerated. What stayed
 behind is the service's evidence, not the protocol: the consumed-key table, the
 recorded descriptors and the parity test that holds the two together are that
 service's acceptance check, and it now imports this package to run them.
