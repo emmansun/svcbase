@@ -1,6 +1,7 @@
 // Package logging provides structured correlation logs emitted to stdout/stderr
 // with secret redaction by construction. Every record carries the OpenTelemetry
-// trace/span correlation identifiers when a span is active, and sensitive
+// trace/span correlation identifiers when a span is active, the request
+// correlation identifier when the context carries one, and sensitive
 // attributes (tokens, passwords, private keys, connection strings, full bodies
 // or private configuration) are redacted before serialization. Callers pass
 // reviewed fields only; the handler adds defense-in-depth key/value redaction.
@@ -78,9 +79,10 @@ func parseLevel(level string) slog.Level {
 	}
 }
 
-// correlationHandler injects trace/span correlation identifiers from the context
-// into every record before delegating to the redacting JSON handler. When bridge
-// is set it also emits the redacted record to the global OTel LoggerProvider.
+// correlationHandler injects the request correlation identifier and the
+// trace/span identifiers from the context into every record before delegating to
+// the redacting JSON handler. When bridge is set it also emits the redacted
+// record to the global OTel LoggerProvider.
 type correlationHandler struct {
 	inner    slog.Handler
 	bridge   bool
@@ -93,12 +95,19 @@ func (h *correlationHandler) Enabled(ctx context.Context, level slog.Level) bool
 }
 
 func (h *correlationHandler) Handle(ctx context.Context, r slog.Record) error {
+	var attrs []slog.Attr
+	if id := CorrelationID(ctx); id != "" {
+		attrs = append(attrs, slog.String("correlation_id", id))
+	}
 	if sc := trace.SpanContextFromContext(ctx); sc.IsValid() {
-		r = r.Clone()
-		r.AddAttrs(
+		attrs = append(attrs,
 			slog.String("trace_id", sc.TraceID().String()),
 			slog.String("span_id", sc.SpanID().String()),
 		)
+	}
+	if len(attrs) > 0 {
+		r = r.Clone()
+		r.AddAttrs(attrs...)
 	}
 	if h.bridge {
 		h.emitOTel(ctx, r)
