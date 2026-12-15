@@ -141,14 +141,16 @@ func LoadOnce(ctx context.Context, opts Options) (*Snapshot, error) {
 	mode := DetectMode(env)
 	if mode.Platform == PlatformLocal {
 		cmsValues := Values{}
+		var instances []string
 		if opts.LocalPaths != nil {
-			resolved, err := LoadLocalValues(*opts.LocalPaths, env)
+			resolved, names, err := loadLocalValues(*opts.LocalPaths, env)
 			if err != nil {
 				return nil, err
 			}
 			cmsValues = resolved
+			instances = names
 		}
-		return Build(Inputs{CMS: cmsValues, Packaged: opts.Packaged, Env: env})
+		return Build(Inputs{CMS: cmsValues, Packaged: opts.Packaged, Env: env, Instances: instances})
 	}
 	return loadCluster(ctx, opts, env)
 }
@@ -189,10 +191,11 @@ func loadCluster(ctx context.Context, opts Options, env Env) (*Snapshot, error) 
 	}
 
 	return Build(Inputs{
-		CMS:      CredentialValues(descriptors, document, env),
-		Packaged: opts.Packaged,
-		Env:      env,
-		Version:  document.Version,
+		CMS:       CredentialValues(descriptors, document, env),
+		Packaged:  opts.Packaged,
+		Env:       env,
+		Version:   document.Version,
+		Instances: descriptors.InstanceNames(env),
 	})
 }
 
@@ -205,6 +208,18 @@ type Source struct {
 
 // NewSource builds a reloadable source from the same options LoadOnce takes.
 func NewSource(opts Options) *Source { return &Source{opts: opts} }
+
+// Reloadable implements ReloadPolicy. Cluster mode fetches a versioned document
+// the loop can see change; local mode reads files that carry no version, so the
+// loop would only re-read them - the Java agent registers no refresh listener in
+// local mode either, and the resolver skips the loop for the same reason.
+func (s *Source) Reloadable() bool {
+	env := s.opts.Env
+	if env == nil {
+		env = OSEnv
+	}
+	return DetectMode(env).Platform == PlatformCluster
+}
 
 // Load implements Loader.
 func (s *Source) Load(ctx context.Context, generation uint64) (*Snapshot, error) {

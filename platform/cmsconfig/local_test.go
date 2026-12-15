@@ -203,6 +203,131 @@ func TestTheLocalExclusionFollowsTheOverriddenInstanceName(t *testing.T) {
 	}
 }
 
+// The Java local handler does not read a fixed top-level key: it parses every
+// top-level array value as a service list and logs (does not refuse) entries that
+// are not arrays. A file that uses another spelling for the same list, with a
+// metadata key beside it, must resolve identically.
+func TestLocalServicesReadAnyTopLevelArray(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "backing_services.json")
+	writeFile(t, path, `{
+		"_note": "metadata beside the service list is skipped",
+		"SERVICE": [
+			{"name": "orders-db", "credentials": {"hosts": {"host1": "db-a", "host2": "db-b"}, "port": 27017, "replica_set": "rs0"}},
+			{"name": "config-service", "credentials": {"client_password": "transport-secret"}}
+		],
+		"LEGACY": [
+			{"name": "cache", "credentials": {"endpoint": "cache:6379"}}
+		]
+	}`)
+	values, err := LoadLocalValues(LocalPaths{Services: path}, envOf(nil))
+	if err != nil {
+		t.Fatalf("LoadLocalValues: %v", err)
+	}
+	want := map[string]string{
+		"orders-db.hosts.host1": "db-a",
+		"orders-db.hosts.host2": "db-b",
+		"orders-db.port":        "27017",
+		"orders-db.replica_set": "rs0",
+		"cache.endpoint":        "cache:6379",
+	}
+	for key, expected := range want {
+		if got := values[key]; got != expected {
+			t.Errorf("%s = %q, want %q", key, got, expected)
+		}
+	}
+	if _, ok := values["config-service.client_password"]; ok {
+		t.Error("the transport instance must not reach the configuration surface")
+	}
+}
+
+func TestLocalServicesRejectAFileWithNoInstances(t *testing.T) {
+	dir := t.TempDir()
+	for name, body := range map[string]string{
+		"only metadata": `{"_note": "no list here"}`,
+		"empty list":    `{"services": []}`,
+		"not an object": `["not", "an", "object"]`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(dir, "services.json")
+			writeFile(t, path, body)
+			_, err := LoadLocalValues(LocalPaths{Services: path}, envOf(nil))
+			if kindOf(t, err) != KindLocal {
+				t.Fatalf("error = %v, want a local failure", err)
+			}
+			if !strings.Contains(err.Error(), "services.json") {
+				t.Errorf("error %q must name the file", err)
+			}
+		})
+	}
+}
+
+func TestLoadOnceLocalPublishesInstanceNames(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "services.json")
+	writeFile(t, path, `{
+		"SERVICE": [
+			{"name": "orders-db", "credentials": {"hosts": {"host1": "db-a"}, "port": 27017}},
+			{"name": "config-service", "credentials": {"client_password": "transport-secret"}},
+			{"name": "app-config", "credentials": {"aes_key": "passphrase"}}
+		]
+	}`)
+	snapshot, err := LoadOnce(t.Context(), Options{
+		Env:        envOf(map[string]string{"CONFIG_AGENT_IS_LOCAL_MODE": "true"}),
+		LocalPaths: &LocalPaths{Services: path},
+	})
+	if err != nil {
+		t.Fatalf("LoadOnce: %v", err)
+	}
+	instances := snapshot.Instances()
+	if len(instances) != 2 || instances[0] != "app-config" || instances[1] != "orders-db" {
+		t.Fatalf("instances = %v, want the configuration instances sorted", instances)
+	}
+	orders := snapshot.Instance("orders-db")
+	if orders["port"] != "27017" || orders["hosts.host1"] != "db-a" {
+		t.Errorf("orders-db = %v", orders)
+	}
+	if _, ok := orders["orders-db.port"]; ok {
+		t.Error("Instance must strip the instance prefix")
+	}
+	orders["port"] = "mutated"
+	if again := snapshot.Instance("orders-db"); again["port"] != "27017" {
+		t.Error("Instance must return a copy")
+	}
+	if transport := snapshot.Instance("config-service"); len(transport) != 0 {
+		t.Errorf("transport instance = %v, want empty", transport)
+	}
+	if unknown := snapshot.Instance("absent"); len(unknown) != 0 {
+		t.Errorf("unknown instance = %v, want empty", unknown)
+	}
+}
+
+func TestResolverDelegatesInstanceAccessors(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "services.json")
+	writeFile(t, path, `{"services":[{"name":"orders-db","credentials":{"port":27017}}]}`)
+	source := NewSource(Options{
+		Env:        envOf(map[string]string{"CONFIG_AGENT_IS_LOCAL_MODE": "true"}),
+		LocalPaths: &LocalPaths{Services: path},
+	})
+	resolver, err := NewResolver(source, 1)
+	if err != nil {
+		t.Fatalf("NewResolver: %v", err)
+	}
+	if len(resolver.Instances()) != 0 {
+		t.Error("an unloaded resolver lists no instance")
+	}
+	if err := resolver.Load(t.Context()); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if got := resolver.Instances(); len(got) != 1 || got[0] != "orders-db" {
+		t.Errorf("instances = %v, want [orders-db]", got)
+	}
+	if got := resolver.Instance("orders-db"); got["port"] != "27017" {
+		t.Errorf("orders-db = %v", got)
+	}
+}
+
 func assertTransportAbsent(t *testing.T, values Values) {
 	t.Helper()
 	for key := range values {

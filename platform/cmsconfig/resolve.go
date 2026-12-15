@@ -19,6 +19,7 @@ type Snapshot struct {
 	generation uint64
 	values     map[string]string
 	keys       []string
+	instances  []string
 	relaxed    []RelaxedMatch
 }
 
@@ -67,6 +68,39 @@ func (s *Snapshot) Len() int {
 	return len(s.keys)
 }
 
+// Instances lists the configuration instances the snapshot was built from,
+// sorted: the names whose credentials were flattened into the snapshot, with the
+// transport instance left out. It is empty for a snapshot built without
+// instance names.
+func (s *Snapshot) Instances() []string {
+	if s == nil {
+		return nil
+	}
+	return append([]string{}, s.instances...)
+}
+
+// Instance returns one instance's credentials keyed by attribute name: the
+// dotted keys of the snapshot with the `<instance>.` prefix removed. The result
+// is a copy, so a caller can hold it without a later reload leaking into it.
+// Unknown instances and the transport instance return an empty map.
+//
+// Flat keys keep an array's index in the attribute name (`hosts.0`, `hosts.1`),
+// drop empty strings and null, and do not preserve object order — the same shape
+// every reader of the flat snapshot already sees.
+func (s *Snapshot) Instance(name string) Values {
+	out := Values{}
+	if s == nil || strings.TrimSpace(name) == "" {
+		return out
+	}
+	prefix := strings.TrimSpace(name) + "."
+	for _, key := range s.keys {
+		if strings.HasPrefix(key, prefix) {
+			out[strings.TrimPrefix(key, prefix)] = s.values[key]
+		}
+	}
+	return out
+}
+
 // String renders a redacted summary: a snapshot formatted into a log line must
 // not print a single value.
 func (s *Snapshot) String() string {
@@ -93,6 +127,10 @@ type Inputs struct {
 	Version string
 	// Generation is the snapshot number, assigned by the reload loop.
 	Generation uint64
+	// Instances names the configuration instances CMS was flattened from, the
+	// transport instance excluded. The snapshot reports them sorted so callers
+	// can discover instances without scanning flat keys for a prefix.
+	Instances []string
 }
 
 // Build resolves every key of every layer and returns an immutable snapshot.
@@ -134,6 +172,7 @@ func Build(in Inputs) (*Snapshot, error) {
 		generation: in.Generation,
 		values:     make(map[string]string, len(keys)),
 		keys:       make([]string, 0, len(keys)),
+		instances:  sortedInstances(in.Instances),
 	}
 	for _, key := range sortedKeys(keys) {
 		value, ok, err := resolver.value(key, nil)
@@ -167,6 +206,27 @@ func sortedKeys(set map[string]struct{}) []string {
 	}
 	sort.Strings(keys)
 	return keys
+}
+
+// sortedInstances copies instance names into a stable, duplicate-free order and
+// drops blank entries, so a caller ordering them differently still reads the
+// same list from the snapshot.
+func sortedInstances(names []string) []string {
+	out := make([]string, 0, len(names))
+	for _, name := range names {
+		name = strings.TrimSpace(name)
+		if name != "" {
+			out = append(out, name)
+		}
+	}
+	sort.Strings(out)
+	unique := out[:0]
+	for _, name := range out {
+		if len(unique) == 0 || unique[len(unique)-1] != name {
+			unique = append(unique, name)
+		}
+	}
+	return unique
 }
 
 // resolver expands references across the layers. It memoises resolved values, so
@@ -314,19 +374,45 @@ func (r *resolver) expandPlaceholder(body string, stack []string, depth int) (st
 		}
 	}
 	if hasFallback {
+		// A SpEL fallback such as `${key:#{null}}` is the Spring way to write
+		// "absent when the key is missing": `#{null}` evaluates to null, which
+		// this resolver has no representation for, so it resolves to the empty
+		// default `${key:}` resolves to. Any other expression asks for SpEL
+		// evaluation the resolver does not perform; refusing beats handing a
+		// literal `#{...}` string to a consumer as if it were a value.
+		trimmed := strings.TrimSpace(fallback)
+		if trimmed == "#{null}" {
+			return "", nil
+		}
+		if strings.HasPrefix(trimmed, "#{") {
+			return "", fmt.Errorf("SpEL default is not supported; write ${%s:} for an absent value", name)
+		}
 		return r.expandText(fallback, stack, depth+1)
 	}
 	return "", fmt.Errorf("unresolved reference ${%s}", name)
 }
 
+// placeholderOpen reports whether the brace at index i opens a nested
+// placeholder the way the Java runtime writes them: `${...}` property references
+// and `#{...}` SpEL expressions. Counting both keeps `${key:#{null}}` from
+// closing at the inner brace, which used to leave the trailing brace in the
+// value and hand `#{null` back as a literal fallback.
+func placeholderOpen(text string, i int) bool {
+	if i == 0 {
+		return false
+	}
+	return text[i-1] == '$' || text[i-1] == '#'
+}
+
 // closingBrace finds the `}` that ends a reference starting at from, counting
-// nested `${` so `${a:${b}}` closes at the right place.
+// nested `${` and `#{` so `${a:${b}}` and `${a:#{null}}` close at the right
+// place.
 func closingBrace(text string, from int) (int, error) {
 	depth := 0
 	for i := from; i < len(text); i++ {
 		switch text[i] {
 		case '{':
-			if i > 0 && text[i-1] == '$' {
+			if placeholderOpen(text, i) {
 				depth++
 			}
 		case '}':
@@ -346,7 +432,7 @@ func splitDefault(body string) (name, fallback string, ok bool) {
 	for i := 0; i < len(body); i++ {
 		switch body[i] {
 		case '{':
-			if i > 0 && body[i-1] == '$' {
+			if placeholderOpen(body, i) {
 				depth++
 			}
 		case '}':
@@ -420,8 +506,8 @@ func StaticValues(document Document) Values {
 func CredentialValues(descriptors Descriptors, document Document, env Env) Values {
 	values := Values{}
 	excluded := ""
-	if configService, err := descriptors.ConfigService(env); err == nil {
-		excluded = configService.Name + "."
+	if name := descriptors.configServiceName(env); name != "" {
+		excluded = name + "."
 	}
 	for key, value := range descriptors.CredentialValues(document.Tokens) {
 		if excluded != "" && strings.HasPrefix(key, excluded) {

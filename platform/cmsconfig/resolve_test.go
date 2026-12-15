@@ -192,6 +192,115 @@ func TestSnapshotIsSortedAndReadOnly(t *testing.T) {
 	}
 }
 
+// A Spring fallback `#{null}` says "absent when the key is missing". It must
+// not be handed back as a literal, and its closing brace must not survive in the
+// value when the key is present.
+func TestBuildResolvesSpelNullFallbacks(t *testing.T) {
+	snapshot, err := Build(Inputs{
+		CMS: Values{"orders-db.replica_set": "rs0"},
+		Packaged: Values{
+			"present": "${orders-db.replica_set:#{null}}",
+			"absent":  "${orders-db.missing:#{null}}",
+			"nested":  "${orders-db.missing:${orders-db.replica_set:#{null}}}",
+			"plain":   "${orders-db.missing:}",
+		},
+	})
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	want := map[string]string{
+		"present": "rs0",
+		"absent":  "",
+		"nested":  "rs0",
+		"plain":   "",
+	}
+	for key, expected := range want {
+		got, ok := snapshot.Value(key)
+		if !ok || got != expected {
+			t.Errorf("%s = %q (present %t), want %q", key, got, ok, expected)
+		}
+	}
+	empty, err := Build(Inputs{Packaged: Values{"k": "${missing:#{null}}"}})
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	if got, ok := empty.Value("k"); !ok || got != "" {
+		t.Errorf("k = %q (present %t), want a materialised empty default like ${key:}", got, ok)
+	}
+}
+
+func TestBuildRefusesSpelDefaultsOtherThanNull(t *testing.T) {
+	packaged := Values{"port": "${orders-db.port:#{T(java.lang.Integer).MAX_VALUE}}"}
+	_, err := Build(Inputs{Packaged: packaged})
+	if kindOf(t, err) != KindMissing {
+		t.Fatalf("error = %v, want a missing-key failure", err)
+	}
+	for _, fragment := range []string{"port", "SpEL"} {
+		if !strings.Contains(err.Error(), fragment) {
+			t.Errorf("error %q must mention %q", err, fragment)
+		}
+	}
+	// A default is only evaluated when the key is missing, so a present key is
+	// not refused for its unused expression.
+	present, err := Build(Inputs{
+		CMS:      Values{"orders-db.port": "27017"},
+		Packaged: packaged,
+	})
+	if err != nil {
+		t.Fatalf("Build with the key present: %v", err)
+	}
+	if got, _ := present.Value("port"); got != "27017" {
+		t.Errorf("port = %q, want the key's value", got)
+	}
+}
+
+func TestSnapshotPublishesInstancesAndTheirCredentials(t *testing.T) {
+	snapshot, err := Build(Inputs{
+		CMS: Values{
+			"orders-db.hosts.0": "db-a",
+			"orders-db.hosts.1": "db-b",
+			"orders-db.port":    "27017",
+			"cache.hosts.0":     "cache-a",
+		},
+		Instances: []string{"orders-db", "cache", "orders-db", " "},
+	})
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	instances := snapshot.Instances()
+	if len(instances) != 2 || instances[0] != "cache" || instances[1] != "orders-db" {
+		t.Fatalf("instances = %v, want sorted unique names", instances)
+	}
+	instances[0] = "mutated"
+	if again := snapshot.Instances(); again[0] != "cache" {
+		t.Error("Instances must return a copy")
+	}
+	orders := snapshot.Instance("orders-db")
+	want := map[string]string{"hosts.0": "db-a", "hosts.1": "db-b", "port": "27017"}
+	if len(orders) != len(want) {
+		t.Fatalf("orders-db = %v", orders)
+	}
+	for key, expected := range want {
+		if orders[key] != expected {
+			t.Errorf("orders-db[%s] = %q, want %q", key, orders[key], expected)
+		}
+	}
+	orders["port"] = "mutated"
+	if again := snapshot.Instance("orders-db"); again["port"] != "27017" {
+		t.Error("Instance must return a copy")
+	}
+	if got := snapshot.Instance("cache"); len(got) != 1 || got["hosts.0"] != "cache-a" {
+		t.Errorf("cache = %v", got)
+	}
+	if got := snapshot.Instance("absent"); len(got) != 0 {
+		t.Errorf("unknown instance = %v, want empty", got)
+	}
+	var nilSnapshot *Snapshot
+	if nilSnapshot.Instances() != nil || len(nilSnapshot.Instance("orders-db")) != 0 {
+		t.Error("a nil snapshot publishes nothing")
+	}
+}
+
 func TestCredentialValuesFlattenTheInstancesOnly(t *testing.T) {
 	descriptors := Descriptors{
 		"app-config":     {Name: "app-config", Fields: map[string]any{"aes_key": "from-descriptor"}},

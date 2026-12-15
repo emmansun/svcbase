@@ -112,6 +112,19 @@ func TestLoadOnceClusterMode(t *testing.T) {
 	if _, ok := snapshot.Value("config-service.client_password"); ok {
 		t.Error("the config-service descriptor must not become configuration")
 	}
+	// The snapshot names the configuration instances and hands each one's
+	// credentials back without its prefix, transport instance excluded.
+	instances := snapshot.Instances()
+	if len(instances) != 2 || instances[0] != "azure-blob" || instances[1] != "mongodb-replset" {
+		t.Errorf("instances = %v, want the configuration instances without the transport", instances)
+	}
+	mongo := snapshot.Instance("mongodb-replset")
+	if mongo["hosts.primary"] != "mongo-a" || mongo["port"] != "27017" {
+		t.Errorf("mongodb-replset = %v", mongo)
+	}
+	if transport := snapshot.Instance("config-service"); len(transport) != 0 {
+		t.Errorf("transport instance = %v, want empty", transport)
+	}
 }
 
 // A live descriptor has exactly five fields — no `realm` — and an eight-byte

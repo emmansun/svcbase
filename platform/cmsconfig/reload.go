@@ -19,6 +19,15 @@ type Loader interface {
 	Load(ctx context.Context, generation uint64) (*Snapshot, error)
 }
 
+// ReloadPolicy is the optional Loader interface that says whether a reload can
+// observe anything new. A loader that does not implement it is reloaded, which
+// keeps the behaviour of any Loader written before this check.
+type ReloadPolicy interface {
+	// Reloadable reports whether a later load could produce a different
+	// snapshot. False means the loop would only re-read the same inputs.
+	Reloadable() bool
+}
+
 // Resolver owns the current snapshot. Readers take the pointer once and keep it
 // for the whole request, so a swap can never show them half of one document and
 // half of another.
@@ -70,14 +79,28 @@ func (r *Resolver) Start(ctx context.Context) error {
 	if err := r.Load(ctx); err != nil {
 		return err
 	}
+	if !r.reloadable() {
+		return nil
+	}
 	go r.loop(ctx)
 	return nil
 }
 
 // Run continues the reload loop after a first load that already succeeded. It is
 // separate from Start so the composition root can validate the first snapshot
-// and abort startup on a bad one before reloads are accepted.
-func (r *Resolver) Run(ctx context.Context) { go r.loop(ctx) }
+// and abort startup on a bad one before reloads are accepted. A loader that
+// reports itself non-reloadable gets no loop, exactly as Start gives it none.
+func (r *Resolver) Run(ctx context.Context) {
+	if !r.reloadable() {
+		return
+	}
+	go r.loop(ctx)
+}
+
+func (r *Resolver) reloadable() bool {
+	policy, ok := r.loader.(ReloadPolicy)
+	return !ok || policy.Reloadable()
+}
 
 func (r *Resolver) loop(ctx context.Context) {
 	ticker := time.NewTicker(r.interval)
@@ -168,6 +191,13 @@ func (r *Resolver) FirstNonEmpty(keys ...string) (string, bool) {
 // descriptor through a flat Source: the descriptor nests `hosts` as an object, so
 // the keys arrive one per host and can only be found by prefix.
 func (r *Resolver) Keys() []string { return r.Snapshot().Keys() }
+
+// Instances lists the configuration instances of the current snapshot.
+func (r *Resolver) Instances() []string { return r.Snapshot().Instances() }
+
+// Instance reads one instance's credentials, keyed by attribute name, from the
+// current snapshot.
+func (r *Resolver) Instance(name string) Values { return r.Snapshot().Instance(name) }
 
 // Health reports the last reload outcome: nil while the snapshot is current, and
 // the (already redacted) cause while it is stale. Readiness consults it, so a

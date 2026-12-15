@@ -210,13 +210,22 @@ func readAttributes(dir string) (map[string]any, []string, error) {
 // The instance name can be overridden — the agent reads
 // `config_service_instance_name` — and the aliases cover the legacy spelling.
 func (d Descriptors) ConfigService(env Env) (Descriptor, error) {
-	names := configServiceNames(env)
-	for _, name := range names {
-		if descriptor, ok := d[name]; ok {
-			return descriptor, nil
+	if name := d.configServiceName(env); name != "" {
+		return d[name], nil
+	}
+	return Descriptor{}, fail(KindDescriptor, "config-service descriptor", strings.Join(configServiceNames(env), "|"), nil)
+}
+
+// configServiceName is the name of the transport instance in d, or the empty
+// string when d binds no config service (a local services file that names no
+// transport instance is valid; it simply has nothing to exclude).
+func (d Descriptors) configServiceName(env Env) string {
+	for _, name := range configServiceNames(env) {
+		if _, ok := d[name]; ok {
+			return name
 		}
 	}
-	return Descriptor{}, fail(KindDescriptor, "config-service descriptor", strings.Join(names, "|"), nil)
+	return ""
 }
 
 // configServiceNames lists the names that can denote the config service, the
@@ -243,6 +252,21 @@ func (d Descriptors) Names() []string {
 		names = append(names, name)
 	}
 	sort.Strings(names)
+	return names
+}
+
+// InstanceNames lists the names that make up the configuration surface, sorted:
+// every descriptor except the config service's, which is transport rather than
+// configuration. It is the same exclusion CredentialValues applies, exposed so
+// a snapshot can list its instances without re-deriving the rule.
+func (d Descriptors) InstanceNames(env Env) []string {
+	excluded := d.configServiceName(env)
+	names := make([]string, 0, len(d))
+	for _, name := range d.Names() {
+		if name != excluded {
+			names = append(names, name)
+		}
+	}
 	return names
 }
 

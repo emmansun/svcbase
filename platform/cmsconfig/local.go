@@ -1,10 +1,12 @@
 package cmsconfig
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 )
 
@@ -43,17 +45,27 @@ func ParseLocalPaths(data []byte) (LocalPaths, error) {
 // from the instance credentials and exposes them only through
 // `ConfigAgent.getConfig(name)` (see CredentialValues).
 func LoadLocalValues(paths LocalPaths, env Env) (Values, error) {
+	values, _, err := loadLocalValues(paths, env)
+	return values, err
+}
+
+// loadLocalValues is LoadLocalValues plus the names of the instances whose
+// credentials it flattened. The names come from the same descriptors, so an
+// instance is listed exactly when its values are in the snapshot; the transport
+// instance is excluded from both by the one rule in InstanceNames.
+func loadLocalValues(paths LocalPaths, env Env) (Values, []string, error) {
 	values := Values{}
 	if err := loadLocalEnvironment(paths.Environment, values); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	if err := loadLocalServices(paths.Services, values, env); err != nil {
-		return nil, err
+	instances, err := loadLocalServices(paths.Services, values, env)
+	if err != nil {
+		return nil, nil, err
 	}
 	if err := loadLocalStatic(paths.Static); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return values, nil
+	return values, instances, nil
 }
 
 // LoadLocalPathsFile reads the declared local inputs from a file, which is where
@@ -96,20 +108,24 @@ func loadLocalEnvironment(path string, values Values) error {
 	return nil
 }
 
-// loadLocalServices reads the bound instances. The agent accepts a JSON file with
-// a `services` array of `{name, credentials}`; a mount shaped like the cluster one
-// (one directory per instance) is accepted as well, so a captured cluster mount
-// can be replayed locally. Both forms are turned into descriptors and handed to
-// CredentialValues, which is the one place that decides what reaches the
-// configuration surface — so the transport instance is excluded here exactly as it
-// is in cluster mode. A `flattenInto` per source would let the two paths drift.
-func loadLocalServices(path string, values Values, env Env) error {
+// loadLocalServices reads the bound instances. The agent accepts a JSON file of
+// `{name, credentials}` entries under a top-level array; a mount shaped like the
+// cluster one (one directory per instance) is accepted as well, so a captured
+// cluster mount can be replayed locally. Both forms are turned into descriptors
+// and handed to CredentialValues, which is the one place that decides what
+// reaches the configuration surface — so the transport instance is excluded here
+// exactly as it is in cluster mode. A `flattenInto` per source would let the two
+// paths drift.
+//
+// The returned names are the configuration instances, transport excluded, in the
+// order the snapshot reports them.
+func loadLocalServices(path string, values Values, env Env) ([]string, error) {
 	if strings.TrimSpace(path) == "" {
-		return nil
+		return nil, nil
 	}
 	info, err := os.Stat(path)
 	if err != nil {
-		return fail(KindLocal, "read local services", filepath.Base(path), err)
+		return nil, fail(KindLocal, "read local services", filepath.Base(path), err)
 	}
 	var descriptors Descriptors
 	if info.IsDir() {
@@ -118,37 +134,69 @@ func loadLocalServices(path string, values Values, env Env) error {
 		descriptors, err = parseLocalServices(path)
 	}
 	if err != nil {
-		return err
+		return nil, err
 	}
 	for key, value := range CredentialValues(descriptors, Document{}, env) {
 		values[key] = value
 	}
-	return nil
+	return descriptors.InstanceNames(env), nil
 }
 
 // parseLocalServices reads the agent's JSON form into the descriptor shape the
 // directory form produces, so both forms share one exclusion rule.
+//
+// The top-level key is not fixed: the Java handler iterates the top-level object
+// and parses every array value as a service list, whatever key it sits under
+// (`services` in the local agent kit, `SERVICE` in other bindings), and only logs
+// entries whose value is not an array — a comment or metadata key, for instance.
+// So every top-level array is read and every other top-level value is skipped,
+// rather than one hard-coded key silently yielding no instances. A file that
+// declares a services path but binds no instance is a format mismatch until
+// proven otherwise, so it fails like an empty descriptor directory instead of
+// leaving the process without credentials.
 func parseLocalServices(path string) (Descriptors, error) {
+	base := filepath.Base(path)
 	body, err := os.ReadFile(path)
 	if err != nil {
-		return nil, fail(KindLocal, "read local services", filepath.Base(path), err)
+		return nil, fail(KindLocal, "read local services", base, err)
 	}
-	var document struct {
-		Services []struct {
+	var sections map[string]json.RawMessage
+	if err := json.Unmarshal(body, &sections); err != nil {
+		return nil, fail(KindLocal, "parse local services", base, err)
+	}
+	names := make([]string, 0, len(sections))
+	for name := range sections {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	descriptors := make(Descriptors, len(sections))
+	for _, section := range names {
+		raw := bytes.TrimSpace(sections[section])
+		if len(raw) == 0 || raw[0] != '[' {
+			continue
+		}
+		// Numbers stay json.Number, as in a descriptor mount, so an integer port
+		// is rendered the way the Java handler renders it.
+		decoder := json.NewDecoder(bytes.NewReader(raw))
+		decoder.UseNumber()
+		var entries []struct {
 			Name        string         `json:"name"`
 			Credentials map[string]any `json:"credentials"`
-		} `json:"services"`
-	}
-	if err := json.Unmarshal(body, &document); err != nil {
-		return nil, fail(KindLocal, "parse local services", filepath.Base(path), err)
-	}
-	descriptors := make(Descriptors, len(document.Services))
-	for _, service := range document.Services {
-		name := strings.TrimSpace(service.Name)
-		if name == "" {
-			return nil, fail(KindLocal, "parse local services", filepath.Base(path), fmt.Errorf("service entry without a name"))
 		}
-		descriptors[name] = Descriptor{Name: name, Fields: service.Credentials}
+		if err := decoder.Decode(&entries); err != nil {
+			return nil, fail(KindLocal, "parse local services", base, fmt.Errorf("%s: %w", section, err))
+		}
+		for _, service := range entries {
+			name := strings.TrimSpace(service.Name)
+			if name == "" {
+				return nil, fail(KindLocal, "parse local services", base, fmt.Errorf("service entry without a name"))
+			}
+			descriptors[name] = Descriptor{Name: name, Fields: service.Credentials}
+		}
+	}
+	if len(descriptors) == 0 {
+		return nil, fail(KindLocal, "parse local services", base, fmt.Errorf("no service instances found"))
 	}
 	return descriptors, nil
 }

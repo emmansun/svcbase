@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -163,6 +164,46 @@ func TestReloadLoopStopsOnContextCancel(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 	if loader.callCount() > after+1 {
 		t.Errorf("calls kept growing after cancel: %d -> %d", after, loader.callCount())
+	}
+}
+
+func TestSourceReloadableFollowsTheMode(t *testing.T) {
+	cluster := NewSource(Options{Env: envOf(map[string]string{"KUBERNETES_SERVICE_HOST": "10.0.0.1"})})
+	if !cluster.Reloadable() {
+		t.Error("cluster mode fetches a versioned document and must be reloadable")
+	}
+	local := NewSource(Options{Env: envOf(map[string]string{"CONFIG_AGENT_IS_LOCAL_MODE": "true"})})
+	if local.Reloadable() {
+		t.Error("local mode reads files with no version and must not be reloadable")
+	}
+}
+
+// Local files carry no version, so the loop can only re-read the same snapshot:
+// like the Java agent, no loop is started at all.
+func TestLocalSourceSkipsTheReloadLoop(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "services.json")
+	writeFile(t, path, `{"services":[{"name":"app-config","credentials":{"aes_key":"passphrase"}}]}`)
+	source := NewSource(Options{
+		Env:        envOf(map[string]string{"CONFIG_AGENT_IS_LOCAL_MODE": "true"}),
+		LocalPaths: &LocalPaths{Services: path},
+	})
+	resolver, err := NewResolver(source, 5*time.Millisecond)
+	if err != nil {
+		t.Fatalf("NewResolver: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := resolver.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	resolver.Run(ctx)
+	time.Sleep(100 * time.Millisecond)
+	if reloads, failures := resolver.Stats(); reloads != 1 || failures != 0 {
+		t.Errorf("stats = %d/%d, want exactly the first load", reloads, failures)
+	}
+	if got, ok := resolver.Value("app-config.aes_key"); !ok || got != "passphrase" {
+		t.Errorf("value = %q (present %t)", got, ok)
 	}
 }
 
