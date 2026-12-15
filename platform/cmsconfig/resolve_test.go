@@ -301,6 +301,34 @@ func TestSnapshotPublishesInstancesAndTheirCredentials(t *testing.T) {
 	}
 }
 
+func TestInstanceRefusesANameThatIsNotAPublishedInstance(t *testing.T) {
+	snapshot, err := Build(Inputs{
+		CMS:       Values{"orders-db.port": "27017"},
+		Packaged:  Values{"extra.setting": "value", "unregistered.port": "8080"},
+		Instances: []string{"orders-db"},
+	})
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	if got := snapshot.Instance("orders-db"); got["port"] != "27017" {
+		t.Errorf("orders-db = %v", got)
+	}
+	// A packaged property whose prefix spells a name is not an instance, even
+	// when only some instances are published or none are named at all.
+	for _, name := range []string{"extra", "unregistered"} {
+		if got := snapshot.Instance(name); len(got) != 0 {
+			t.Errorf("Instance(%q) = %v, want empty: a packaged property is not an instance", name, got)
+		}
+	}
+	unnamed, err := Build(Inputs{Packaged: Values{"unregistered.port": "8080"}})
+	if err != nil {
+		t.Fatalf("Build without instances: %v", err)
+	}
+	if got := unnamed.Instance("unregistered"); len(got) != 0 {
+		t.Errorf("Instance with no published instances = %v, want empty", got)
+	}
+}
+
 func TestCredentialValuesFlattenTheInstancesOnly(t *testing.T) {
 	descriptors := Descriptors{
 		"app-config":     {Name: "app-config", Fields: map[string]any{"aes_key": "from-descriptor"}},

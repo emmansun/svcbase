@@ -89,16 +89,32 @@ func (s *Snapshot) Instances() []string {
 // every reader of the flat snapshot already sees.
 func (s *Snapshot) Instance(name string) Values {
 	out := Values{}
-	if s == nil || strings.TrimSpace(name) == "" {
+	if s == nil {
 		return out
 	}
-	prefix := strings.TrimSpace(name) + "."
+	name = strings.TrimSpace(name)
+	if name == "" || !s.publishedInstance(name) {
+		return out
+	}
+	prefix := name + "."
 	for _, key := range s.keys {
 		if strings.HasPrefix(key, prefix) {
 			out[strings.TrimPrefix(key, prefix)] = s.values[key]
 		}
 	}
 	return out
+}
+
+// publishedInstance reports whether name is one of the instances the snapshot
+// was built from. A package-only property whose dotted prefix happens to spell a
+// name is not an instance, so the prefix check alone would hand it back.
+func (s *Snapshot) publishedInstance(name string) bool {
+	for _, instance := range s.instances {
+		if instance == name {
+			return true
+		}
+	}
+	return false
 }
 
 // String renders a redacted summary: a snapshot formatted into a log line must
