@@ -301,6 +301,38 @@ func TestSnapshotPublishesInstancesAndTheirCredentials(t *testing.T) {
 	}
 }
 
+// A variable set to an empty string is set: Spring's property source answers ""
+// and never consults the placeholder default. Deployments clear defaulted
+// endpoints that way (`URL=`), so a blank value treated as unset would resolve
+// such a key back to its defaulted endpoint.
+func TestBuildTreatsAnEmptyEnvironmentVariableAsSet(t *testing.T) {
+	snapshot, err := Build(Inputs{
+		Packaged: Values{
+			"user-profile-url": "${USER_PROFILE_URL:https://default.example/profile}",
+			"direct":           "${USER_PROFILE_URL}",
+		},
+		Env: envOf(map[string]string{"USER_PROFILE_URL": ""}),
+	})
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	for _, key := range []string{"user-profile-url", "direct"} {
+		if got, ok := snapshot.Value(key); !ok || got != "" {
+			t.Errorf("%s = %q (present %t), want the empty environment value", key, got, ok)
+		}
+	}
+	unset, err := Build(Inputs{
+		Packaged: Values{"user-profile-url": "${USER_PROFILE_URL:https://default.example/profile}"},
+		Env:      envOf(nil),
+	})
+	if err != nil {
+		t.Fatalf("Build with the variable unset: %v", err)
+	}
+	if got, _ := unset.Value("user-profile-url"); got != "https://default.example/profile" {
+		t.Errorf("user-profile-url = %q, want the default when the variable is unset", got)
+	}
+}
+
 func TestInstanceRefusesANameThatIsNotAPublishedInstance(t *testing.T) {
 	snapshot, err := Build(Inputs{
 		CMS:       Values{"orders-db.port": "27017"},

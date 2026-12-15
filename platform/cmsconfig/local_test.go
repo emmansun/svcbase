@@ -258,7 +258,32 @@ func TestLocalServicesRejectAFileWithNoInstances(t *testing.T) {
 			if !strings.Contains(err.Error(), "services.json") {
 				t.Errorf("error %q must name the file", err)
 			}
+			if strings.Contains(body, "_note") && !strings.Contains(err.Error(), "_note") {
+				t.Errorf("error %q must name the skipped top-level key", err)
+			}
 		})
+	}
+}
+
+func TestLoadLocalReturnsInstanceNames(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "services.json")
+	writeFile(t, path, `{
+		"services": [
+			{"name": "orders-db", "credentials": {"port": 27017}},
+			{"name": "config-service", "credentials": {"client_password": "transport-secret"}},
+			{"name": "app-config", "credentials": {"aes_key": "passphrase"}}
+		]
+	}`)
+	values, instances, err := LoadLocal(LocalPaths{Services: path}, envOf(nil))
+	if err != nil {
+		t.Fatalf("LoadLocal: %v", err)
+	}
+	if len(instances) != 2 || instances[0] != "app-config" || instances[1] != "orders-db" {
+		t.Fatalf("instances = %v, want the configuration instances sorted", instances)
+	}
+	if values["orders-db.port"] != "27017" {
+		t.Errorf("values = %v", values)
 	}
 }
 

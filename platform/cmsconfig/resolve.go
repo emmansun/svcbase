@@ -384,8 +384,13 @@ func (r *resolver) expandPlaceholder(body string, stack []string, depth int) (st
 	// The environment is a lookup-only fallback: a deployment that sets
 	// DEPLOY_ENVIRONMENT resolves `spring.profiles.active=${DEPLOY_ENVIRONMENT}`
 	// without the environment becoming part of the snapshot.
+	//
+	// A variable that is set to an empty string is still set: Spring's property
+	// source answers "" and never consults the placeholder default. Deployments
+	// clear defaulted endpoints that way (`URL=`), so treating a blank value as
+	// unset would resolve such a key back to its defaulted endpoint.
 	if r.env != nil {
-		if value, ok := r.env(name); ok && strings.TrimSpace(value) != "" {
+		if value, ok := r.env(name); ok {
 			return r.expandText(value, stack, depth+1)
 		}
 	}

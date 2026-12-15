@@ -40,19 +40,32 @@ func ParseLocalPaths(data []byte) (LocalPaths, error) {
 // the exclusion of the config-service descriptor, which is transport rather than
 // configuration.
 //
+// It returns values only. A caller that builds a snapshot itself should use
+// LoadLocal and pass the returned names as Inputs.Instances, otherwise
+// Snapshot.Instances and Snapshot.Instance stay empty; LoadOnce and Source
+// already do that.
+//
 // The declared static files are read but contribute no value, for the same
 // reason the cluster document's static half does not: the agent keeps them apart
 // from the instance credentials and exposes them only through
 // `ConfigAgent.getConfig(name)` (see CredentialValues).
 func LoadLocalValues(paths LocalPaths, env Env) (Values, error) {
-	values, _, err := loadLocalValues(paths, env)
+	values, _, err := LoadLocal(paths, env)
 	return values, err
 }
 
-// loadLocalValues is LoadLocalValues plus the names of the instances whose
-// credentials it flattened. The names come from the same descriptors, so an
-// instance is listed exactly when its values are in the snapshot; the transport
-// instance is excluded from both by the one rule in InstanceNames.
+// LoadLocal is LoadLocalValues plus the names of the configuration instances
+// whose credentials it flattened, sorted and with the transport instance
+// excluded. Pass them as Inputs.Instances when building a snapshot directly.
+func LoadLocal(paths LocalPaths, env Env) (Values, []string, error) {
+	return loadLocalValues(paths, env)
+}
+
+// loadLocalValues is LoadLocal's implementation: values plus the names of the
+// instances whose credentials it flattened. The names come from the same
+// descriptors, so an instance is listed exactly when its values are in the
+// snapshot; the transport instance is excluded from both by the one rule in
+// InstanceNames.
 func loadLocalValues(paths LocalPaths, env Env) (Values, []string, error) {
 	values := Values{}
 	if err := loadLocalEnvironment(paths.Environment, values); err != nil {
@@ -171,9 +184,11 @@ func parseLocalServices(path string) (Descriptors, error) {
 	sort.Strings(names)
 
 	descriptors := make(Descriptors, len(sections))
+	var skipped []string
 	for _, section := range names {
 		raw := bytes.TrimSpace(sections[section])
 		if len(raw) == 0 || raw[0] != '[' {
+			skipped = append(skipped, section)
 			continue
 		}
 		// Numbers stay json.Number, as in a descriptor mount, so an integer port
@@ -196,6 +211,10 @@ func parseLocalServices(path string) (Descriptors, error) {
 		}
 	}
 	if len(descriptors) == 0 {
+		if len(skipped) > 0 {
+			return nil, fail(KindLocal, "parse local services", base,
+				fmt.Errorf("no service instances found (skipped non-array top-level keys: %s)", strings.Join(skipped, ", ")))
+		}
 		return nil, fail(KindLocal, "parse local services", base, fmt.Errorf("no service instances found"))
 	}
 	return descriptors, nil
