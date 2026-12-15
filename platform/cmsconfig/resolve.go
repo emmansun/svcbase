@@ -15,12 +15,13 @@ const maxReferenceDepth = 16
 // generation: the map is never mutated after Build returns, and a reload swaps
 // the pointer to a new snapshot.
 type Snapshot struct {
-	version    string
-	generation uint64
-	values     map[string]string
-	keys       []string
-	instances  []string
-	relaxed    []RelaxedMatch
+	version     string
+	generation  uint64
+	values      map[string]string
+	keys        []string
+	instances   []string
+	credentials []string
+	relaxed     []RelaxedMatch
 }
 
 // Value returns the resolved value of a dotted property name, and whether the
@@ -79,10 +80,12 @@ func (s *Snapshot) Instances() []string {
 	return append([]string{}, s.instances...)
 }
 
-// Instance returns one instance's credentials keyed by attribute name: the
-// dotted keys of the snapshot with the `<instance>.` prefix removed. The result
-// is a copy, so a caller can hold it without a later reload leaking into it.
-// Unknown instances and the transport instance return an empty map.
+// Instance returns one published instance's credentials keyed by attribute
+// name: the CMS credential keys with the `<instance>.` prefix removed, resolved
+// as the snapshot resolved them. The result is a copy, so a caller can hold it
+// without a later reload leaking into it. Unknown instances, the transport
+// instance, and a packaged property whose prefix happens to spell a published
+// instance name all stay out: the view is built from the credential layer only.
 //
 // Flat keys keep an array's index in the attribute name (`hosts.0`, `hosts.1`),
 // drop empty strings and null, and do not preserve object order — the same shape
@@ -97,7 +100,7 @@ func (s *Snapshot) Instance(name string) Values {
 		return out
 	}
 	prefix := name + "."
-	for _, key := range s.keys {
+	for _, key := range s.credentials {
 		if strings.HasPrefix(key, prefix) {
 			out[strings.TrimPrefix(key, prefix)] = s.values[key]
 		}
@@ -184,11 +187,12 @@ func Build(in Inputs) (*Snapshot, error) {
 	}
 
 	snapshot := &Snapshot{
-		version:    in.Version,
-		generation: in.Generation,
-		values:     make(map[string]string, len(keys)),
-		keys:       make([]string, 0, len(keys)),
-		instances:  sortedInstances(in.Instances),
+		version:     in.Version,
+		generation:  in.Generation,
+		values:      make(map[string]string, len(keys)),
+		keys:        make([]string, 0, len(keys)),
+		instances:   sortedInstances(in.Instances),
+		credentials: credentialKeys(in.CMS),
 	}
 	for _, key := range sortedKeys(keys) {
 		value, ok, err := resolver.value(key, nil)
@@ -243,6 +247,21 @@ func sortedInstances(names []string) []string {
 		}
 	}
 	return unique
+}
+
+// credentialKeys lists the keys the credential layer defines with a non-blank
+// value — the only keys an instance view may read. A blank CMS value is treated
+// the same way raw treats it, as no definition, so a packaged property is not
+// mistaken for a credential either.
+func credentialKeys(cms Values) []string {
+	out := make([]string, 0, len(cms))
+	for key, value := range cms {
+		if strings.TrimSpace(value) != "" {
+			out = append(out, key)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 // resolver expands references across the layers. It memoises resolved values, so

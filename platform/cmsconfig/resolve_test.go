@@ -333,6 +333,45 @@ func TestBuildTreatsAnEmptyEnvironmentVariableAsSet(t *testing.T) {
 	}
 }
 
+// Instance reads the credential layer only: a packaged property whose dotted
+// name starts with a published instance's prefix is application configuration,
+// not an instance credential, even though the flat snapshot still resolves it.
+func TestInstanceReadsTheCredentialLayerOnly(t *testing.T) {
+	snapshot, err := Build(Inputs{
+		CMS: Values{
+			"orders-db.port":  "27017",
+			"orders-db.user":  "svc",
+			"orders-db.blank": "",
+		},
+		Packaged: Values{
+			"orders-db.pool.max": "16",
+			"orders-db.port":     "9999",
+			"orders-db.blank":    "from-packaged",
+		},
+		Instances: []string{"orders-db"},
+	})
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	orders := snapshot.Instance("orders-db")
+	want := map[string]string{"port": "27017", "user": "svc"}
+	if len(orders) != len(want) {
+		t.Fatalf("orders-db = %v, want only the credential keys %v", orders, want)
+	}
+	for key, expected := range want {
+		if orders[key] != expected {
+			t.Errorf("orders-db[%s] = %q, want %q", key, orders[key], expected)
+		}
+	}
+	// The flat snapshot keeps resolving the packaged keys as before.
+	if got, _ := snapshot.Value("orders-db.pool.max"); got != "16" {
+		t.Errorf("orders-db.pool.max = %q, want the packaged value", got)
+	}
+	if got, _ := snapshot.Value("orders-db.blank"); got != "from-packaged" {
+		t.Errorf("orders-db.blank = %q, want the packaged value", got)
+	}
+}
+
 func TestInstanceRefusesANameThatIsNotAPublishedInstance(t *testing.T) {
 	snapshot, err := Build(Inputs{
 		CMS:       Values{"orders-db.port": "27017"},
