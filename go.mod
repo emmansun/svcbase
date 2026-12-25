@@ -3,6 +3,7 @@ module github.com/emmansun/svcbase
 go 1.26.10
 
 require (
+	go.mongodb.org/mongo-driver/v2 v2.11.0
 	go.opentelemetry.io/otel v1.48.0
 	go.opentelemetry.io/otel/log v1.48.0
 	go.opentelemetry.io/otel/metric v1.48.0
